@@ -1,0 +1,599 @@
+#include <Wire.h>                 //  I2C (LCD/RTC)
+#include <LiquidCrystal_I2C.h>    // LCD 16x2 por I2C (PCF8574)
+#include <ThreeWire.h>            // Interfaz 3-wire para DS1302
+#include <RtcDS1302.h>            // Librería RTC DS1302
+#include <DHT.h>                  // Sensor DHT11 (T y HR)
+#include <math.h>                 // Funciones matemáticas (pow, isfinite)
+#include <SPI.h>                  // Bus SPI (microSD)
+#include <SD.h>                   // Tarjeta microSD
+#include <SoftwareSerial.h>       // UART por software (HC-05)
+
+/* ====== BLUETOOTH (HC-05 a 9600) ====== */
+// Puerto serie por software: RX=D4 (desde TXD HC-05), TX=D5 (hacia RXD HC-05 con divisor)
+SoftwareSerial bt(4,5);
+
+/* ====== SENSORES Y CONSTANTES ====== */
+// LDR -> estimación de lux y % luz
+const int   PIN_LDR = A2;         // Entrada analógica para el LDR (nodo del divisor)
+const float VCC     = 5.0;        // Tensión de referencia del divisor
+const float R_FIJA  = 10000.0;    // Resistencia fija (10k) a GND en el divisor
+const float A_LDR   = 2138694.0;  // Constantes del modelo fotoconductivo
+const float B_LDR   = 0.7533;
+
+// Calibración de %Luz (extremos de referencia del entorno)
+int ldrDarkRaw   = 20;            // RAW en oscuridad -> 0%
+int ldrBrightRaw = 900;           // RAW con luz fuerte -> 100%
+
+// Conversión LDR: para divisor con LDR a +5 V y 10k a GND (RAW sube con luz)
+// Convierte lectura cruda a lux aplicando el modelo; recorta valores absurdos.
+/**
+ * rawToLux: convierte el valor ADC del LDR a lux (modelo fotoconductivo).
+ * Entradas: raw (0–1023)
+ * Salida: lux estimados con recorte anti-picos.
+ */
+float rawToLux(int raw){
+  float v = raw * (VCC / 1023.0);
+  if (v < 0.0005) v = 0.0005;
+  if (v > VCC - 0.0005) v = VCC - 0.0005;
+
+  float rldr = R_FIJA * (VCC - v) / v;
+  float lux  = pow(A_LDR / rldr, 1.0 / B_LDR);
+
+  if (!isfinite(lux) || lux < 0) lux = 0;
+  if (lux > 120000.0) lux = 120000.0; // recorte anti-picos
+  return lux;
+}
+
+/**
+ * lightPercentFromRaw: mapea RAW del LDR a 0–100 % usando ldrDarkRaw/ldrBrightRaw.
+ * Evita división por cero y limita a [0,100].
+ */
+int lightPercentFromRaw(int raw){
+  if (ldrBrightRaw <= ldrDarkRaw + 1) return 0;
+  long p = (long)(raw - ldrDarkRaw) * 100L / (ldrBrightRaw - ldrDarkRaw);
+  if (p < 0) p = 0; if (p > 100) p = 100;
+  return (int)p;
+}
+
+// === DHT11 ===
+#define DHTPIN  2                 // Pin de datos del DHT11
+#define DHTTYPE DHT11
+DHT dht(DHTPIN, DHTTYPE);
+
+/**
+ * readDHTrobusto: lee T y HR del DHT11 con hasta 5 reintentos y validación de rangos.
+ * Devuelve true si la lectura es válida y escribe t/h por referencia.
+ */
+bool readDHTrobusto(float &t, float &h){
+  const uint8_t MAX_TRIES = 5;
+  for (uint8_t i=0; i<MAX_TRIES; i++){
+    h = dht.readHumidity();
+    t = dht.readTemperature();
+    if (!isnan(t) && !isnan(h) && t > -20 && t < 80 && h >= 0 && h <= 100) return true;
+    delay(50);
+  }
+  return false;
+}
+
+// LCD 16x2 por I2C
+#define LCD_ADDR 0x27
+LiquidCrystal_I2C lcd(LCD_ADDR, 16, 2);
+
+// RTC DS1302 (IO, SCLK, CE) -> (D7, D6, D8)
+ThreeWire myWire(7, 6, 8);
+RtcDS1302<ThreeWire> Rtc(myWire);
+
+// Sensor de suelo (YL-69 analógico)
+#define PIN_SUELO A0
+const int SUELO_SECO   = 1020;    // Referencia en seco (promedio)
+const int SUELO_MOJADO = 300;     // Referencia en muy húmedo (promedio)
+
+// microSD (SPI)
+const int SD_CS = 9;              // Chip Select de la SD
+bool sd_ok = false;               // Estado de inicialización de SD
+
+// Botón (clic simple para navegar / doble clic para muestrear)
+/**
+ * Antirrebote y doble clic no bloqueantes:
+ * - DEBOUNCE_MS: ventana de antirrebote
+ * - DOUBLE_MS: ventana para detectar doble clic
+ */
+const int BUTTON_PIN = 3;
+const unsigned long DEBOUNCE_MS = 35;
+const unsigned long DOUBLE_MS   = 450;
+bool btnStable = HIGH, btnLastRead = HIGH;
+unsigned long lastBounceMs = 0, lastClickMs = 0;
+uint8_t pendingClicks = 0;
+
+// Paginado de la LCD (sin auto-rotación)
+byte page = 0;                     // 0 reloj, 1 temp/hum, 2 suelo, 3 luz
+unsigned long lastClockPaintMs = 0;
+const unsigned long CLOCK_REFRESH_MS = 500; // refresco de segundos en reloj
+
+// Muestreo periódico (por defecto 10 min)
+unsigned long samplePeriodMs = 600000;
+unsigned long lastSampleMs   = 0;
+
+/* ====== LEDs DE ESTADO ====== */
+const int LED_BLUE = A1;          // LED azul: OK fijo
+const int LED_RED  = A3;          // LED rojo: advertencia/falla
+
+// Banderas de estado del último ciclo de muestreo
+bool lastDhtOk = true;
+bool lastLogOk = true;
+bool sdWarnNearFull = false;
+
+// Umbral de advertencia por tamaño del archivo (p. ej., 90 % del cupo esperado)
+const unsigned long LOG_WARN_BYTES = 5UL * 1024UL * 1024UL; // ~5 MB
+
+// Soporte de parpadeo no bloqueante del LED rojo
+unsigned long _redMs = 0;
+bool _redOn = false;
+
+/**
+ * redBlinkService: conmuta el LED rojo cada 'periodMs' sin bloquear (blink).
+ */
+void redBlinkService(unsigned long periodMs){
+  unsigned long now = millis();
+  if (now - _redMs >= periodMs){
+    _redMs = now;
+    _redOn = !_redOn;
+    pinMode(LED_RED, OUTPUT);
+    digitalWrite(LED_RED, _redOn ? HIGH : LOW);
+  }
+}
+
+/**
+ * updateLedsByStatus: refleja el estado del sistema con LEDs (OK, advertencia, falla).
+ */
+void updateLedsByStatus(){
+  bool anyFail = (!sd_ok) || (!lastLogOk) || (!lastDhtOk);
+
+  if (anyFail){
+    // Falla: rojo fijo, azul apagado
+    pinMode(LED_RED, OUTPUT);  digitalWrite(LED_RED, HIGH);
+    pinMode(LED_BLUE, OUTPUT); digitalWrite(LED_BLUE, LOW);
+    return;
+  }
+  if (sdWarnNearFull){
+    // Advertencia: rojo parpadeo, azul apagado
+    pinMode(LED_BLUE, OUTPUT); digitalWrite(LED_BLUE, LOW);
+    redBlinkService(800);
+    return;
+  }
+  // Normal: azul fijo, rojo apagado
+  pinMode(LED_BLUE, OUTPUT); digitalWrite(LED_BLUE, HIGH);
+  pinMode(LED_RED,  OUTPUT); digitalWrite(LED_RED,  LOW);
+}
+
+/* ====== AUTO-APAGADO LCD ====== */
+// Apaga backlight tras inactividad; despierta al tocar botón o por BT
+const unsigned long LCD_IDLE_OFF_MS = 60000; // 60 s
+bool lcdOn = true;
+unsigned long lastUiMs = 0;
+
+/**
+ * lcdSleep: apaga la retroiluminación (ahorro de energía).
+ */
+void lcdSleep() {
+  if (lcdOn) {
+    lcd.noBacklight();           // lcd.noDisplay();
+    lcdOn = false;
+  }
+}
+
+/**
+ * lcdWake: enciende backlight y redibuja la página actual.
+ */
+void lcdWake() {
+  if (!lcdOn) {
+    lcd.backlight();             // olcd.display();
+    lcdOn = true;
+    // Redibuja la vista activa
+    if      (page == 0) showClock();
+    else if (page == 1) showDHT();
+    else if (page == 2) showSoil();
+    else                showLight();
+  }
+  lastUiMs = millis();
+}
+
+/* ---- helpers (utilitarios de impresión) ---- */
+/**
+ * print2d: imprime un entero con 2 dígitos (agrega 0 a la izquierda).
+ */
+void print2d(int n) { if (n < 10) lcd.print('0'); lcd.print(n); }
+
+/**
+ * printTimestampISO: escribe fecha-hora como YYYY-MM-DDTHH:MM:SS en un Stream.
+ */
+void printTimestampISO(Stream &s, const RtcDateTime& now) {
+  s.print(now.Year()); s.print('-');
+  if (now.Month() < 10) s.print('0'); s.print(now.Month()); s.print('-');
+  if (now.Day()   < 10) s.print('0'); s.print(now.Day());
+  s.print('T');
+  if (now.Hour()  < 10) s.print('0'); s.print(now.Hour());  s.print(':');
+  if (now.Minute()< 10) s.print('0'); s.print(now.Minute());s.print(':');
+  if (now.Second()< 10) s.print('0'); s.print(now.Second());
+}
+
+/* ====== SD / LOG ====== */
+/**
+ * writeCsvHeaderIfNew: si el archivo está vacío, escribe la cabecera CSV.
+ */
+void writeCsvHeaderIfNew(File &f) {
+  if (f && f.size() == 0) {
+    f.println("timestamp,temp_c,hum,light_lux,light_pct,plus1,marker");
+  }
+}
+
+/**
+ * logCsvLine: toma una muestra, arma la fila y la escribe en log.csv (append).
+ * También actualiza banderas de estado y umbral de “casi lleno”.
+ */
+bool logCsvLine(bool marker=false) {
+  if (!sd_ok) { lastLogOk = false; return false; }
+
+  RtcDateTime now = Rtc.GetDateTime();
+
+  // Suelo: raw y % (recorte a 0–100)
+  int rawSuelo = analogRead(PIN_SUELO);
+  int porcSuelo = map(rawSuelo, SUELO_MOJADO, SUELO_SECO, 100, 0);
+  if (porcSuelo < 0) porcSuelo = 0; if (porcSuelo > 100) porcSuelo = 100;
+
+  // Luz: raw, lux y %
+  int rawLdr = analogRead(PIN_LDR);
+  float lux  = rawToLux(rawLdr);
+  int light_pct = lightPercentFromRaw(rawLdr);
+
+  // DHT: lectura robusta
+  float h, t;
+  bool dhtOK = readDHTrobusto(t, h);
+  lastDhtOk = dhtOK;
+
+  // Abrir CSV y escribir
+  File f = SD.open("log.csv", FILE_WRITE);
+  if (!f) { lastLogOk = false; return false; }
+  writeCsvHeaderIfNew(f);
+
+  printTimestampISO(f, now); f.print(',');
+  if (dhtOK) f.print(t,1); else f.print("NaN"); f.print(',');
+  if (dhtOK) f.print((int)h); else f.print("NaN"); f.print(',');
+
+  f.print((long)lux); f.print(',');      // lux estimados
+  f.print(light_pct); f.print(',');      // % luz
+  f.print(porcSuelo); f.print(',');      // % suelo
+  f.println(marker?1:0);                 // marker (0 auto / 1 forzada)
+
+  // Advertencia por tamaño de archivo
+  if (f.size() >= LOG_WARN_BYTES) sdWarnNearFull = true;
+
+  f.close();
+  lastLogOk = true;
+  return true;
+}
+
+/* ====== Pantallas (LCD) ====== */
+/**
+ * showClock: muestra HH:MM:SS en fila 1 y DD/MM/AA en fila 2.
+ */
+void showClock() {
+  RtcDateTime now = Rtc.GetDateTime();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  print2d(now.Hour());  lcd.print(':');
+  print2d(now.Minute());lcd.print(':');
+  print2d(now.Second());
+  lcd.setCursor(0, 1);
+  print2d(now.Day());   lcd.print('/');
+  print2d(now.Month()); lcd.print('/');
+  lcd.print(now.Year() % 100);
+}
+
+/**
+ * showDHT: muestra temperatura (°C) y humedad (%) o error si falló el DHT.
+ */
+void showDHT() {
+  float h, t;
+  bool dhtOK = readDHTrobusto(t, h);
+
+  lcd.clear();
+  if (!dhtOK) {
+    lcd.setCursor(0,0); lcd.print("Error DHT");
+    lcd.setCursor(0,1); lcd.print("Reintentando...");
+  } else {
+    lcd.setCursor(0,0);
+    lcd.print("Temp: "); lcd.print(t,1); lcd.write((uint8_t)223); lcd.print("C");
+    lcd.setCursor(0,1);
+    lcd.print("Hum : "); lcd.print((int)h); lcd.print(" %");
+  }
+}
+
+/**
+ * showSoil: muestra % de humedad de suelo y el RAW leído.
+ */
+void showSoil() {
+  int raw  = analogRead(PIN_SUELO);
+  int porc = map(raw, SUELO_MOJADO, SUELO_SECO, 100, 0);
+  if (porc < 0)   porc = 0;
+  if (porc > 100) porc = 100;
+  lcd.clear();
+  lcd.setCursor(0,0); lcd.print("Suelo: "); lcd.print(porc); lcd.print("%   ");
+  lcd.setCursor(0,1); lcd.print("Raw: ");   lcd.print(raw);  lcd.print("    ");
+}
+
+/**
+ * showLight: muestra % de luz y lux (en k si supera 1000).
+ */
+void showLight() {
+  int raw   = analogRead(PIN_LDR);
+  float lux = rawToLux(raw);
+  int pct   = lightPercentFromRaw(raw);
+
+  lcd.clear();
+  lcd.setCursor(0,0);
+  lcd.print("Luz: "); lcd.print(pct); lcd.print("%   ");
+
+  lcd.setCursor(0,1);
+  if (lux < 1000) { lcd.print((int)lux); }
+  else { lcd.print(lux/1000, 1); lcd.print("k"); }
+  lcd.print(" lx     ");
+}
+
+/* ====== Reporte por Bluetooth ====== */
+/**
+ * btSendPrettyReport: envía por BT un reporte legible del estado actual.
+ * Incluye hora/fecha, T/HR, luz (lux y %) y % de suelo; marca si 'marker' es true.
+ */
+void btSendPrettyReport(bool marker=false){
+  RtcDateTime now = Rtc.GetDateTime();
+
+  int rawSuelo = analogRead(PIN_SUELO);
+  int porcSuelo = map(rawSuelo, SUELO_MOJADO, SUELO_SECO, 100, 0);
+  if (porcSuelo < 0) porcSuelo = 0; if (porcSuelo > 100) porcSuelo = 100;
+
+  int rawLdr = analogRead(PIN_LDR);
+  float lux  = rawToLux(rawLdr);
+  int light_pct = lightPercentFromRaw(rawLdr);
+
+  float h, t;
+  bool dhtOK = readDHTrobusto(t, h);
+
+  // Línea 1: hora/fecha
+  if (now.Hour() < 10) bt.print('0'); bt.print(now.Hour()); bt.print(':');
+  if (now.Minute() < 10) bt.print('0'); bt.print(now.Minute()); bt.print(':');
+  if (now.Second() < 10) bt.print('0'); bt.print(now.Second()); bt.print(' ');
+  if (now.Day() < 10) bt.print('0'); bt.print(now.Day()); bt.print('/');
+  if (now.Month() < 10) bt.print('0'); bt.print(now.Month()); bt.print('/');
+  bt.println(now.Year());
+
+  // Variables
+  if (dhtOK) { bt.print("Temp: "); bt.print(t,1); bt.println(" C"); }
+  else bt.println("Temp: NaN");
+  if (dhtOK) { bt.print("Hum : "); bt.print((int)h); bt.println(" %"); }
+  else bt.println("Hum : NaN");
+
+  bt.print("Luz : "); bt.print((long)lux); bt.print(" lux  ");
+  bt.print(light_pct); bt.println(" %");
+
+  bt.print("Suelo: "); bt.print(porcSuelo); bt.println(" %");
+
+  if (marker) bt.println("(marker=1)");
+}
+
+/* ====== Muestreo completo ====== */
+/**
+ * doSampleAndLog: ejecuta el ciclo medir → guardar CSV → enviar por BT
+ * y restaura la pantalla activa. Marca la fila si 'marker' es true.
+ */
+void doSampleAndLog(bool marker=false){
+  // Feedback en LCD (si está apagada, sólo actualiza buffer interno)
+  lcd.clear(); lcd.setCursor(0,0); lcd.print("Midiendo...");
+  bool ok = logCsvLine(marker);
+  lcd.setCursor(0,1); lcd.print(ok ? "Log OK" : "Log fallo");
+
+  // Reporte por Bluetooth
+  btSendPrettyReport(marker);
+
+  // Restaurar la vista
+  delay(400);
+  if      (page == 0) showClock();
+  else if (page == 1) showDHT();
+  else if (page == 2) showSoil();
+  else                showLight();
+}
+
+/* ====== Parser de comandos BT ====== */
+String btLine;
+
+/**
+ * parseSetTime: interpreta SETTIME=YYYY-MM-DDTHH:MM:SS y ajusta el RTC.
+ */
+bool parseSetTime(const String &s){
+  if (!s.startsWith("SETTIME=")) return false;
+  String iso = s.substring(8); // YYYY-MM-DDTHH:MM:SS
+  if (iso.length()<19 || iso.charAt(10)!='T') return false;
+  int y=iso.substring(0,4).toInt();
+  int m=iso.substring(5,7).toInt();
+  int d=iso.substring(8,10).toInt();
+  int H=iso.substring(11,13).toInt();
+  int M=iso.substring(14,16).toInt();
+  int S=iso.substring(17,19).toInt();
+  if (y<2020||m<1||m>12||d<1||d>31||H<0||H>23||M<0||M>59||S<0||S>59) return false;
+  Rtc.SetDateTime(RtcDateTime(y,m,d,H,M,S));
+  return true;
+}
+
+/**
+ * parseSetPeriod: interpreta SETPERIOD=<seg> y ajusta el período (10–600 s).
+ */
+bool parseSetPeriod(const String &s){
+  if (!s.startsWith("SETPERIOD=")) return false;
+  long secs = s.substring(10).toInt();
+  if (secs < 10) secs = 10;
+  if (secs > 600) secs = 600; // 10 s – 10 min
+  samplePeriodMs = (unsigned long)secs * 1000UL;
+  return true;
+}
+
+/**
+ * btTick: atiende el enlace Bluetooth de forma no bloqueante.
+ * Acumula caracteres, detecta fin de línea, parsea comandos y responde.
+ * Opcional: despierta la LCD ante actividad BT.
+ */
+void btTick(){
+  while (bt.available()){
+    char c = (char)bt.read();
+    if (c=='\r' || c=='\n'){
+      if (btLine.length()){
+        btLine.trim();
+        if (btLine.equalsIgnoreCase("GET")) {
+          btSendPrettyReport(false);
+          lcdWake();                //  despertar por BT
+          btLine="";
+          return;
+        }
+        if (btLine.equalsIgnoreCase("PERIOD?")) {
+          bt.print("PERIOD="); bt.println(samplePeriodMs/1000);
+          lcdWake();                
+          btLine="";
+          return;
+        }
+        if (btLine.startsWith("SETTIME=")) {
+          bt.println(parseSetTime(btLine) ? "OK" : "ERR");
+          lcdWake();                
+          btLine="";
+          return;
+        }
+        if (btLine.startsWith("SETPERIOD=")) {
+          bt.println(parseSetPeriod(btLine) ? "OK" : "ERR");
+          lcdWake();                
+          btLine="";
+          return;
+        }
+        bt.println("UNKNOWN");
+        btLine="";
+      }
+    } else {
+      if (btLine.length()<64) btLine += c;
+    }
+  }
+}
+
+/* ====== Botón (UI) ====== */
+/**
+ * buttonTick: gestiona antirrebote, despertar de LCD,
+ * clic simple (navegar páginas) y doble clic (muestreo con marker=1).
+ */
+void buttonTick() {
+  bool readNow = digitalRead(BUTTON_PIN);
+  if (readNow != btnLastRead) { lastBounceMs = millis(); btnLastRead = readNow; }
+  if (millis() - lastBounceMs > DEBOUNCE_MS) {
+    if (btnStable != readNow) {
+      btnStable = readNow;
+      if (btnStable == LOW) {
+        // Primer toque: si la LCD está apagada, sólo despierta
+        if (!lcdOn) {
+          lcdWake();
+          return; // no contar este toque para navegación ni doble clic
+        }
+        lastUiMs = millis(); // interacción válida
+
+        unsigned long now = millis();
+        if (now - lastClickMs <= DOUBLE_MS) {
+          pendingClicks = 0; lastClickMs = 0;
+          // doble clic: muestreo + log + reporte
+          doSampleAndLog(true);
+        } else {
+          pendingClicks = 1; lastClickMs = now;
+        }
+      }
+    }
+    // Confirmación de clic simple si no hubo segundo toque
+    if (pendingClicks == 1 && (millis() - lastClickMs > DOUBLE_MS)) {
+      pendingClicks = 0;
+      page = (page + 1) % 4;
+      lcdWake();  // asegura backlight encendida al navegar
+      if      (page == 0) showClock();
+      else if (page == 1) showDHT();
+      else if (page == 2) showSoil();
+      else                showLight();
+      lastClockPaintMs = millis();
+    }
+  }
+}
+
+/* ====== Setup / Loop ====== */
+/**
+ * setup: inicializa pines, periféricos (LCD, DHT, RTC, SD, BT),
+ * LEDs, pantalla inicial y contadores.
+ */
+void setup() {
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  pinMode(10, OUTPUT); // Requisito SPI maestro en UNO
+
+  Serial.begin(9600);
+  bt.begin(9600);       // Debe coincidir con HC-05
+
+  lcd.init(); lcd.backlight();
+  dht.begin();
+
+  Rtc.Begin();
+  Rtc.SetIsWriteProtected(false);
+  Rtc.SetIsRunning(true);
+
+  sd_ok = SD.begin(SD_CS);
+  if (sd_ok) {
+    File f = SD.open("log.csv", FILE_WRITE);
+    if (f){ writeCsvHeaderIfNew(f); f.close(); }
+  }
+
+  // LEDs de estado
+  pinMode(LED_BLUE, OUTPUT); digitalWrite(LED_BLUE, LOW);
+  pinMode(LED_RED,  OUTPUT); digitalWrite(LED_RED,  LOW);
+  updateLedsByStatus();
+
+  // Mensaje de arranque
+  lcd.clear();
+  lcd.setCursor(0,0); lcd.print("Estacion lista");
+  lcd.setCursor(0,1); lcd.print("BT y SD ");
+  delay(800);
+
+  // Vista inicial y contadores
+  showClock();
+  lastClockPaintMs = millis();
+  lastSampleMs = millis();
+  lastUiMs = millis(); // Auto-sleep UI
+}
+
+/**
+ * loop: lazo no bloqueante. Atiende botón/BT, refresca reloj,
+ * dispara muestreo periódico, gestiona auto-sleep y LEDs.
+ */
+void loop() {
+  buttonTick();
+  btTick();
+
+  // Refrescar segundos del reloj sólo si la LCD está encendida
+  if (page == 0 && lcdOn && (millis() - lastClockPaintMs >= CLOCK_REFRESH_MS)) {
+    showClock();
+    lastClockPaintMs = millis();
+  }
+
+  // Muestreo automático
+  if (millis() - lastSampleMs >= samplePeriodMs) {
+    lastSampleMs = millis();
+    doSampleAndLog(false); // incluye reporte por BT
+  }
+
+  // Auto-apagado de backlight por inactividad
+  if (lcdOn && (millis() - lastUiMs >= LCD_IDLE_OFF_MS)) {
+    lcdSleep();
+  }
+
+  // LEDs (incluye parpadeo del rojo si corresponde)
+  updateLedsByStatus();
+  if (sdWarnNearFull && (sd_ok && lastLogOk && lastDhtOk)) {
+    redBlinkService(800);
+  }
+}
